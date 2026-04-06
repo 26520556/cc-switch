@@ -80,7 +80,7 @@ export function useSettingsForm(): UseSettingsFormResult {
     const normalized: SettingsFormState = {
       ...data,
       showInTray: data.showInTray ?? true,
-      minimizeToTrayOnClose: data.minimizeToTrayOnClose ?? true,
+      closeBehavior: data.closeBehavior ?? "tray",
       enableClaudePluginIntegration:
         data.enableClaudePluginIntegration ?? false,
       silentStartup: data.silentStartup ?? false,
@@ -104,7 +104,7 @@ export function useSettingsForm(): UseSettingsFormResult {
           prev ??
           ({
             showInTray: true,
-            minimizeToTrayOnClose: true,
+            closeBehavior: "tray",
             enableClaudePluginIntegration: false,
             skipClaudeOnboarding: false,
             language: readPersistedLanguage(),
@@ -138,7 +138,7 @@ export function useSettingsForm(): UseSettingsFormResult {
       const normalized: SettingsFormState = {
         ...serverData,
         showInTray: serverData.showInTray ?? true,
-        minimizeToTrayOnClose: serverData.minimizeToTrayOnClose ?? true,
+        closeBehavior: serverData.closeBehavior ?? "tray",
         enableClaudePluginIntegration:
           serverData.enableClaudePluginIntegration ?? false,
         silentStartup: serverData.silentStartup ?? false,
