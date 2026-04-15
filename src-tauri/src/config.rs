@@ -69,9 +69,7 @@ pub fn get_claude_mcp_path() -> PathBuf {
     get_default_claude_mcp_path()
 }
 
-/// 获取 Claude Code 主配置文件路径
-pub fn get_claude_settings_path() -> PathBuf {
-    let dir = get_claude_config_dir();
+fn resolve_claude_settings_path_in_dir(dir: &Path) -> PathBuf {
     let settings = dir.join("settings.json");
     if settings.exists() {
         return settings;
@@ -83,6 +81,87 @@ pub fn get_claude_settings_path() -> PathBuf {
     }
     // 默认新建：回落到标准文件名 settings.json（不再生成 claude.json）
     settings
+}
+
+#[cfg(windows)]
+fn expand_secondary_claude_dirs_from_homes<F>(
+    current_distro: Option<&str>,
+    distros: &[String],
+    mut resolve_home_unc: F,
+) -> Vec<PathBuf>
+where
+    F: FnMut(&str) -> Option<PathBuf>,
+{
+    let mut dirs = Vec::new();
+
+    for distro in distros {
+        let distro = distro.trim();
+        if distro.is_empty()
+            || current_distro.is_some_and(|current| distro.eq_ignore_ascii_case(current))
+        {
+            continue;
+        }
+
+        if let Some(mut home_unc) = resolve_home_unc(distro) {
+            home_unc.push(".claude");
+            dirs.push(home_unc);
+        }
+    }
+
+    dirs
+}
+
+/// 获取 Claude Code 主配置文件路径
+pub fn get_claude_settings_path() -> PathBuf {
+    resolve_claude_settings_path_in_dir(&get_claude_config_dir())
+}
+
+/// 获取 Claude Code 主配置文件路径集合（主路径 + 可推导的附加路径）
+///
+/// 返回值保证：
+/// - 第一个路径始终是主路径（`get_claude_settings_path()` 对应目录）
+/// - 去重（Windows 下不区分大小写）
+pub fn get_claude_settings_paths() -> Vec<PathBuf> {
+    let primary_dir = get_claude_config_dir();
+    #[cfg(windows)]
+    let mut dirs = vec![primary_dir.clone()];
+    #[cfg(not(windows))]
+    let dirs = vec![primary_dir.clone()];
+
+    #[cfg(windows)]
+    {
+        use crate::utils::wsl::{parse_wsl_unc_path, resolve_wsl_home_dir_unc};
+
+        // 当主目录是 \\wsl.localhost\<distro>\... 这类 UNC 路径时，
+        // 也要按每个 distro 的真实 home 推导 ~/.claude，不能复用当前 distro 的 suffix。
+        if let Some((current_distro, _suffix)) = parse_wsl_unc_path(&primary_dir) {
+            if let Some(distros) = crate::settings::get_wsl_distros() {
+                dirs.extend(expand_secondary_claude_dirs_from_homes(
+                    Some(&current_distro),
+                    &distros,
+                    resolve_wsl_home_dir_unc,
+                ));
+            }
+        }
+
+        // 当主目录不是 WSL UNC（例如 C:\Users\...\ .claude）时，
+        // 自动额外加入每个 WSL distro 的 ~/.claude。
+        if parse_wsl_unc_path(&primary_dir).is_none() {
+            if let Some(distros) = crate::settings::get_wsl_distros() {
+                dirs.extend(expand_secondary_claude_dirs_from_homes(
+                    None,
+                    &distros,
+                    resolve_wsl_home_dir_unc,
+                ));
+            }
+        }
+    }
+
+    let raw_paths = dirs
+        .into_iter()
+        .map(|dir| resolve_claude_settings_path_in_dir(&dir))
+        .collect();
+    crate::utils::wsl::dedupe_paths(raw_paths)
 }
 
 /// 获取应用配置目录路径 (~/.cc-switch)
@@ -241,6 +320,8 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use std::collections::HashMap;
 
     #[test]
     fn derive_mcp_path_from_override_preserves_folder_name() {
@@ -270,6 +351,38 @@ mod tests {
     fn derive_mcp_path_from_root_like_dir_returns_none() {
         let override_dir = PathBuf::from("/");
         assert!(derive_mcp_path_from_override(&override_dir).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expand_secondary_claude_dirs_from_homes_uses_each_distro_home() {
+        let distros = vec![
+            "Ubuntu".to_string(),
+            "Debian".to_string(),
+            "Arch".to_string(),
+        ];
+        let homes = HashMap::from([
+            (
+                "Debian".to_string(),
+                PathBuf::from(r"\\wsl.localhost\Debian\home\bob"),
+            ),
+            (
+                "Arch".to_string(),
+                PathBuf::from(r"\\wsl.localhost\Arch\home\carol"),
+            ),
+        ]);
+
+        let dirs = expand_secondary_claude_dirs_from_homes(Some("Ubuntu"), &distros, |distro| {
+            homes.get(distro).cloned()
+        });
+
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from(r"\\wsl.localhost\Debian\home\bob\.claude"),
+                PathBuf::from(r"\\wsl.localhost\Arch\home\carol\.claude"),
+            ]
+        );
     }
 }
 
