@@ -11,6 +11,7 @@ import {
   type UniversalProviderPreset,
 } from "@/config/universalProviderPresets";
 import { ProviderIcon } from "@/components/ProviderIcon";
+import { getReadableTextColor } from "@/lib/theme/customTheme";
 
 type PresetEntry = {
   id: string;
@@ -103,9 +104,9 @@ export function ProviderPresetSelector({
 
     if (isSelected) {
       if (preset.theme?.backgroundColor) {
-        return `${baseClass} text-white`;
+        return baseClass;
       }
-      return `${baseClass} bg-blue-500 text-white dark:bg-blue-600`;
+      return `${baseClass} bg-primary text-primary-foreground`;
     }
 
     return `${baseClass} bg-accent text-muted-foreground hover:bg-accent/80`;
@@ -121,7 +122,9 @@ export function ProviderPresetSelector({
 
     return {
       backgroundColor: preset.theme.backgroundColor,
-      color: preset.theme.textColor || "#FFFFFF",
+      color:
+        preset.theme.textColor ??
+        getReadableTextColor(preset.theme.backgroundColor),
     };
   };
 
@@ -134,7 +137,7 @@ export function ProviderPresetSelector({
           onClick={() => onPresetChange("custom")}
           className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
             selectedPresetId === "custom"
-              ? "bg-blue-500 text-white dark:bg-blue-600"
+              ? "bg-primary text-primary-foreground"
               : "bg-accent text-muted-foreground hover:bg-accent/80"
           }`}
         >
@@ -163,7 +166,7 @@ export function ProviderPresetSelector({
                   ? t(entry.preset.nameKey)
                   : entry.preset.name}
                 {isPartner && (
-                  <span className="absolute -top-1 -right-1 flex items-center gap-0.5 rounded-full bg-gradient-to-r from-amber-500 to-yellow-500 px-1.5 py-0.5 text-[10px] font-bold text-white shadow-md">
+                  <span className="absolute -right-1 -top-1 flex items-center gap-0.5 rounded-full border border-accent/50 bg-accent px-1.5 py-0.5 text-[10px] font-bold text-accent-foreground shadow-sm">
                     <Star className="h-2.5 w-2.5 fill-current" />
                   </span>
                 )}
@@ -189,7 +192,7 @@ export function ProviderPresetSelector({
               >
                 <ProviderIcon icon={preset.icon} name={preset.name} size={14} />
                 {preset.name}
-                <span className="absolute -top-1 -right-1 flex items-center gap-0.5 rounded-full bg-gradient-to-r from-indigo-500 to-purple-500 px-1.5 py-0.5 text-[10px] font-bold text-white shadow-md">
+                <span className="absolute -right-1 -top-1 flex items-center gap-0.5 rounded-full border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[10px] font-bold text-primary shadow-sm">
                   <Layers className="h-2.5 w-2.5" />
                 </span>
               </button>
