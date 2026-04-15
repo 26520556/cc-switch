@@ -1334,6 +1334,14 @@ impl SkillService {
         restored_skill.apps = SkillApps::only(current_app);
         restored_skill.updated_at = 0;
 
+        let enabled_dirs = existing_skills
+            .values()
+            .filter(|skill| skill.apps.is_enabled_for(current_app))
+            .map(|skill| skill.directory.clone())
+            .chain(std::iter::once(restored_skill.directory.clone()))
+            .collect::<Vec<_>>();
+        Self::ensure_no_app_path_conflicts(current_app, &enabled_dirs)?;
+
         Self::copy_dir_recursive(&backup_skill_dir, &restore_path)?;
 
         // 重新计算内容哈希
@@ -1366,13 +1374,26 @@ impl SkillService {
     /// 启用：复制到应用目录
     /// 禁用：从应用目录删除
     pub fn toggle_app(db: &Arc<Database>, id: &str, app: &AppType, enabled: bool) -> Result<()> {
+        let existing_skills = db.get_all_installed_skills()?;
+
         // 获取当前 skill
-        let mut skill = db
-            .get_installed_skill(id)?
+        let mut skill = existing_skills
+            .get(id)
+            .cloned()
             .ok_or_else(|| anyhow!("Skill not found: {id}"))?;
 
         // 更新状态
         skill.apps.set_enabled_for(app, enabled);
+
+        if enabled {
+            let enabled_dirs = existing_skills
+                .values()
+                .filter(|existing| existing.id != skill.id && existing.apps.is_enabled_for(app))
+                .map(|existing| existing.directory.clone())
+                .chain(std::iter::once(skill.directory.clone()))
+                .collect::<Vec<_>>();
+            Self::ensure_no_app_path_conflicts(app, &enabled_dirs)?;
+        }
 
         // 同步文件
         if enabled {
@@ -1396,8 +1417,10 @@ impl SkillService {
         let managed_skills = db.get_all_installed_skills()?;
         let managed_dirs: HashSet<String> = managed_skills
             .values()
-            .map(|s| s.directory.clone())
+            .map(|s| Self::normalize_skill_key(&s.directory))
             .collect();
+        let managed_app_sources = Self::collect_managed_app_sources(managed_skills.values());
+        let ssot_dir = Self::get_ssot_dir().ok();
 
         // 收集所有待扫描的目录及其来源标签
         let mut scan_sources: Vec<(PathBuf, String)> = Vec::new();
@@ -1416,6 +1439,58 @@ impl SkillService {
         let mut unmanaged: HashMap<String, UnmanagedSkill> = HashMap::new();
 
         for (scan_dir, label) in &scan_sources {
+            if let Ok(app) = label.parse::<AppType>() {
+                let entries = Self::list_app_skill_entries(&app, scan_dir)?;
+                for (directory, path) in entries {
+                    let normalized_directory = Self::normalize_skill_key(&directory);
+                    let normalized_app_path = Self::app_relative_skill_path(&app, &directory)
+                        .map(|relative| Self::normalize_skill_path(&relative));
+                    let is_managed_mapped_entry = if let (Some(app_path), Some(ssot_dir)) =
+                        (normalized_app_path.as_ref(), ssot_dir.as_ref())
+                    {
+                        if normalized_directory == *app_path {
+                            managed_app_sources
+                                .get(app.as_str())
+                                .and_then(|sources| sources.get(app_path))
+                                .map(|managed_directory| {
+                                    Self::is_synced_entry_for_source(
+                                        &path,
+                                        &ssot_dir.join(managed_directory),
+                                    )
+                                    .unwrap_or(false)
+                                })
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+
+                    // 对Claude这类会改写live目录结构的app，除了完整目录外
+                    // 还要按实际映射后的叶子路径判断是否已被CC Switch管理，避免同步出的leaf目录
+                    // 再次被扫成unmanaged；但外部嵌套目录仍应保留为可见的unmanaged skill。
+                    if managed_dirs.contains(&normalized_directory) || is_managed_mapped_entry {
+                        continue;
+                    }
+
+                    let skill_md = path.join("SKILL.md");
+                    let (name, description) = Self::read_skill_name_desc(&skill_md, &directory);
+
+                    unmanaged
+                        .entry(directory.clone())
+                        .and_modify(|s| s.found_in.push(label.clone()))
+                        .or_insert(UnmanagedSkill {
+                            directory,
+                            name,
+                            description,
+                            found_in: vec![label.clone()],
+                            path: path.display().to_string(),
+                        });
+                }
+                continue;
+            }
+
             let entries = match fs::read_dir(scan_dir) {
                 Ok(e) => e,
                 Err(_) => continue,
@@ -1426,7 +1501,8 @@ impl SkillService {
                     continue;
                 }
                 let dir_name = entry.file_name().to_string_lossy().to_string();
-                if dir_name.starts_with('.') || managed_dirs.contains(&dir_name) {
+                let normalized_dir_name = Self::normalize_skill_key(&dir_name);
+                if dir_name.starts_with('.') || managed_dirs.contains(&normalized_dir_name) {
                     continue;
                 }
 
@@ -1462,6 +1538,21 @@ impl SkillService {
         let ssot_dir = Self::get_ssot_dir()?;
         let agents_lock = parse_agents_lock();
         let mut imported = Vec::new();
+        let existing_skills = db.get_all_installed_skills()?;
+
+        let claude_enabled_dirs = existing_skills
+            .values()
+            .filter(|skill| skill.apps.claude)
+            .map(|skill| skill.directory.clone())
+            .chain(
+                imports
+                    .iter()
+                    .filter(|selection| selection.apps.claude)
+                    .map(|selection| selection.directory.clone()),
+            )
+            .collect::<Vec<_>>();
+        // Claude live目录会扁平到叶子skill名，这里提前拦截同名冲突，避免导入后互相覆盖
+        Self::ensure_no_app_path_conflicts(&AppType::Claude, &claude_enabled_dirs)?;
 
         // 将 lock 文件中发现的仓库保存到 skill_repos
         save_repos_from_lock(
@@ -1552,6 +1643,14 @@ impl SkillService {
             imported.push(skill);
         }
 
+        // 导入完成后立即同步受影响的应用目录，确保像 Claude 这类需要目录映射的
+        // app 在导入返回时就已经处于可用状态，而不是等后续其他操作再触发 reconcile。
+        for app in AppType::all() {
+            if imported.iter().any(|skill| skill.apps.is_enabled_for(&app)) {
+                Self::sync_to_app(db, &app)?;
+            }
+        }
+
         log::info!("成功导入 {} 个 Skills", imported.len());
 
         Ok(imported)
@@ -1604,10 +1703,19 @@ impl SkillService {
         let app_dir = Self::get_app_skills_dir(app)?;
         fs::create_dir_all(&app_dir)?;
 
-        let dest = app_dir.join(directory);
+        let dest = Self::app_skill_dest_path(app, &app_dir, directory);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
 
-        // 如果已存在则先删除（无论是 symlink 还是真实目录）
+        // 仅允许覆盖由 CC Switch 同步出来的目标，避免误删用户已有目录。
         if dest.exists() || Self::is_symlink(&dest) {
+            if !Self::is_synced_entry_for_source(&dest, &source)? {
+                return Err(anyhow!(
+                    "{app:?} skill 目标路径已存在且不是由 CC Switch 管理: {}",
+                    dest.display()
+                ));
+            }
             Self::remove_path(&dest)?;
         }
 
@@ -1700,7 +1808,7 @@ impl SkillService {
     /// 从应用目录删除 Skill（支持 symlink 和真实目录）
     pub fn remove_from_app(directory: &str, app: &AppType) -> Result<()> {
         let app_dir = Self::get_app_skills_dir(app)?;
-        let skill_path = app_dir.join(directory);
+        let skill_path = Self::app_skill_dest_path(app, &app_dir, directory);
 
         if skill_path.exists() || Self::is_symlink(&skill_path) {
             Self::remove_path(&skill_path)?;
@@ -1715,31 +1823,70 @@ impl SkillService {
         let skills = db.get_all_installed_skills()?;
         let ssot_dir = Self::get_ssot_dir()?;
         let app_dir = Self::get_app_skills_dir(app)?;
-
-        let indexed_skills: HashMap<String, &InstalledSkill> = skills
+        let enabled_dirs = skills
             .values()
-            .map(|skill| (skill.directory.to_lowercase(), skill))
+            .filter(|skill| skill.apps.is_enabled_for(app))
+            .map(|skill| skill.directory.clone())
+            .collect::<Vec<_>>();
+        Self::ensure_no_app_path_conflicts(app, &enabled_dirs)?;
+
+        let enabled_indexed_skills: HashMap<String, &InstalledSkill> = skills
+            .values()
+            .filter_map(|skill| {
+                if !skill.apps.is_enabled_for(app) {
+                    return None;
+                }
+                let relative = Self::app_relative_skill_path(app, &skill.directory)?;
+                Some((Self::normalize_skill_path(&relative), skill))
+            })
             .collect();
+        let managed_sync_sources =
+            skills
+                .values()
+                .fold(HashMap::<String, Vec<String>>::new(), |mut acc, skill| {
+                    if let Some(relative) = Self::app_relative_skill_path(app, &skill.directory) {
+                        acc.entry(Self::normalize_skill_path(&relative))
+                            .or_default()
+                            .push(skill.directory.clone());
+                    }
+                    if matches!(app, AppType::Claude) {
+                        let normalized_original = Self::normalize_skill_key(&skill.directory);
+                        let sources = acc.entry(normalized_original).or_default();
+                        if !sources
+                            .iter()
+                            .any(|directory| directory == &skill.directory)
+                        {
+                            sources.push(skill.directory.clone());
+                        }
+                    }
+                    acc
+                });
 
         if app_dir.exists() {
-            for entry in fs::read_dir(&app_dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                let dir_name = entry.file_name().to_string_lossy().to_string();
+            for (relative_path, path) in Self::list_existing_app_skill_entries(app, &app_dir)? {
+                let normalized_relative = Self::normalize_skill_key(&relative_path);
 
-                if dir_name.starts_with('.') {
+                if enabled_indexed_skills.contains_key(&normalized_relative) {
                     continue;
                 }
 
-                if let Some(skill) = indexed_skills.get(&dir_name.to_lowercase()) {
-                    if !skill.apps.is_enabled_for(app) {
-                        Self::remove_path(&path)?;
-                    }
-                    continue;
-                }
+                let is_managed_synced_entry = managed_sync_sources
+                    .get(&normalized_relative)
+                    .map(|directories| {
+                        directories.iter().any(|directory| {
+                            Self::is_synced_entry_for_source(&path, &ssot_dir.join(directory))
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                let should_remove =
+                    is_managed_synced_entry || Self::is_symlink_to_ssot(&path, &ssot_dir);
 
-                if Self::is_symlink_to_ssot(&path, &ssot_dir) {
+                if should_remove {
                     Self::remove_path(&path)?;
+                    if matches!(app, AppType::Claude) {
+                        Self::prune_empty_parent_dirs(&app_dir, &path)?;
+                    }
                 }
             }
         }
@@ -1748,6 +1895,291 @@ impl SkillService {
             if skill.apps.is_enabled_for(app) {
                 Self::sync_to_app_dir(&skill.directory, app)?;
             }
+        }
+
+        Ok(())
+    }
+
+    fn app_skill_dest_path(app: &AppType, app_dir: &Path, directory: &str) -> PathBuf {
+        app_dir.join(
+            Self::app_relative_skill_path(app, directory)
+                .unwrap_or_else(|| PathBuf::from(directory)),
+        )
+    }
+
+    fn ensure_no_app_path_conflicts(app: &AppType, directories: &[String]) -> Result<()> {
+        let mut path_to_directories: HashMap<String, Vec<String>> = HashMap::new();
+
+        for directory in directories {
+            let Some(relative) = Self::app_relative_skill_path(app, directory) else {
+                continue;
+            };
+            path_to_directories
+                .entry(Self::normalize_skill_path(&relative))
+                .or_default()
+                .push(directory.clone());
+        }
+
+        if let Some((leaf_path, conflicts)) = path_to_directories
+            .into_iter()
+            .find(|(_, directories)| directories.len() > 1)
+        {
+            return Err(anyhow!(
+                "{app:?} skills 目标路径冲突: {leaf_path} <- {}",
+                conflicts.join(", ")
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn app_relative_skill_path(app: &AppType, directory: &str) -> Option<PathBuf> {
+        match app {
+            // Claude的skills目录按叶子skill进行暴露
+            // 对于类似superpowers/<skill>这类分组目录，同步时映射到顶层skill
+            AppType::Claude => Path::new(directory)
+                .file_name()
+                .map(PathBuf::from)
+                .filter(|name| !name.as_os_str().is_empty()),
+            _ => Some(PathBuf::from(directory)),
+        }
+    }
+
+    fn list_app_skill_entries(app: &AppType, app_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+        match app {
+            AppType::Claude => {
+                // Claude可能会把一组skills放在分组目录下
+                // 这里递归扫描所有包含SKILL.md的叶子目录，并保留相对路径用于导入
+                let mut entries = Vec::new();
+                for skill_dir in Self::scan_skills_in_dir(app_dir)? {
+                    let Some(relative) = skill_dir.strip_prefix(app_dir).ok() else {
+                        continue;
+                    };
+                    let directory = relative
+                        .components()
+                        .filter_map(|component| match component {
+                            Component::Normal(name) => Some(name.to_string_lossy().to_string()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if directory.is_empty() {
+                        continue;
+                    }
+                    entries.push((directory, skill_dir));
+                }
+                Ok(entries)
+            }
+            _ => {
+                let mut entries = Vec::new();
+                let read_dir = match fs::read_dir(app_dir) {
+                    Ok(entries) => entries,
+                    Err(_) => return Ok(entries),
+                };
+
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let dir_name = entry.file_name().to_string_lossy().to_string();
+                    if dir_name.starts_with('.') {
+                        continue;
+                    }
+                    if !path.join("SKILL.md").exists() {
+                        continue;
+                    }
+                    entries.push((dir_name, path));
+                }
+
+                Ok(entries)
+            }
+        }
+    }
+
+    fn list_existing_app_skill_entries(
+        app: &AppType,
+        app_dir: &Path,
+    ) -> Result<Vec<(String, PathBuf)>> {
+        match app {
+            AppType::Claude => Self::list_app_skill_entries(app, app_dir),
+            _ => {
+                let mut entries = Vec::new();
+                let read_dir = match fs::read_dir(app_dir) {
+                    Ok(entries) => entries,
+                    Err(_) => return Ok(entries),
+                };
+
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let dir_name = entry.file_name().to_string_lossy().to_string();
+                    if dir_name.starts_with('.') {
+                        continue;
+                    }
+                    entries.push((dir_name, path));
+                }
+
+                Ok(entries)
+            }
+        }
+    }
+
+    fn normalize_skill_key(value: &str) -> String {
+        value.replace('\\', "/").to_lowercase()
+    }
+
+    fn collect_managed_app_sources<'a, I>(skills: I) -> HashMap<String, HashMap<String, String>>
+    where
+        I: IntoIterator<Item = &'a InstalledSkill>,
+    {
+        let skills = skills.into_iter().collect::<Vec<_>>();
+
+        AppType::all()
+            .map(|app| {
+                let paths = skills
+                    .iter()
+                    .filter_map(|skill| {
+                        if !skill.apps.is_enabled_for(&app) {
+                            return None;
+                        }
+                        Self::app_relative_skill_path(&app, &skill.directory).map(|relative| {
+                            (
+                                Self::normalize_skill_path(&relative),
+                                skill.directory.clone(),
+                            )
+                        })
+                    })
+                    .collect();
+                (app.as_str().to_string(), paths)
+            })
+            .collect()
+    }
+
+    fn is_synced_entry_for_source(path: &Path, source: &Path) -> Result<bool> {
+        if Self::is_symlink(path) {
+            return Ok(Self::is_symlink_to_source(path, source));
+        }
+
+        if !path.exists() {
+            return Ok(false);
+        }
+
+        Self::paths_match(source, path)
+    }
+
+    fn is_symlink_to_source(path: &Path, source: &Path) -> bool {
+        if !Self::is_symlink(path) {
+            return false;
+        }
+
+        let Ok(target) = fs::read_link(path) else {
+            return false;
+        };
+
+        let resolved = path
+            .parent()
+            .map(|parent| {
+                if target.is_absolute() {
+                    target.clone()
+                } else {
+                    parent.join(&target)
+                }
+            })
+            .unwrap_or(target.clone());
+
+        let canonical_source = source
+            .canonicalize()
+            .unwrap_or_else(|_| source.to_path_buf());
+        let canonical_target = resolved.canonicalize().unwrap_or(resolved);
+
+        canonical_target == canonical_source
+    }
+
+    fn paths_match(source: &Path, target: &Path) -> Result<bool> {
+        let source_meta = match fs::metadata(source) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        let target_meta = match fs::metadata(target) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+
+        if source_meta.is_dir() != target_meta.is_dir()
+            || source_meta.is_file() != target_meta.is_file()
+        {
+            return Ok(false);
+        }
+
+        if source_meta.is_file() {
+            if source_meta.len() != target_meta.len() {
+                return Ok(false);
+            }
+            return Ok(fs::read(source)? == fs::read(target)?);
+        }
+
+        if !source_meta.is_dir() {
+            return Ok(false);
+        }
+
+        let mut source_entries = HashSet::new();
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            source_entries.insert(name.clone());
+
+            if !Self::paths_match(&entry.path(), &target.join(&name))? {
+                return Ok(false);
+            }
+        }
+
+        for entry in fs::read_dir(target)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if source_entries.contains(&name) || Self::is_ignored_sync_extra(&name) {
+                continue;
+            }
+            return Ok(false);
+        }
+
+        Ok(true)
+    }
+
+    fn is_ignored_sync_extra(name: &std::ffi::OsStr) -> bool {
+        name.to_string_lossy().starts_with('.')
+    }
+
+    fn normalize_skill_path(path: &Path) -> String {
+        path.components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name.to_string_lossy().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+            .to_lowercase()
+    }
+
+    fn prune_empty_parent_dirs(root: &Path, path: &Path) -> Result<()> {
+        let mut current = path.parent();
+
+        while let Some(dir) = current {
+            if dir == root || !dir.starts_with(root) {
+                break;
+            }
+
+            let mut entries = fs::read_dir(dir)?;
+            if entries.next().is_some() {
+                break;
+            }
+
+            fs::remove_dir(dir)?;
+            current = dir.parent();
         }
 
         Ok(())
