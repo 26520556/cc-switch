@@ -10,7 +10,14 @@ interface AppSwitcherProps {
   compact?: boolean;
 }
 
-const ALL_APPS: AppId[] = ["claude", "codex", "gemini", "opencode", "openclaw"];
+const ALL_APPS: AppId[] = [
+  "claude",
+  "codex",
+  "gemini",
+  "opencode",
+  "qwen",
+  "openclaw",
+];
 const STORAGE_KEY = "cc-switch-last-app";
 
 export function AppSwitcher({
@@ -30,6 +37,7 @@ export function AppSwitcher({
     codex: "openai",
     gemini: "gemini",
     opencode: "opencode",
+    qwen: "qwen",
     openclaw: "openclaw",
   };
   const appDisplayName: Record<AppId, string> = {
@@ -37,6 +45,7 @@ export function AppSwitcher({
     codex: "Codex",
     gemini: "Gemini",
     opencode: "OpenCode",
+    qwen: "Qwen",
     openclaw: "OpenClaw",
   };
 

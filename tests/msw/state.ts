@@ -65,6 +65,7 @@ const createDefaultProviders = (): ProvidersByApp => ({
     },
   },
   opencode: {},
+  qwen: {},
   openclaw: {},
 });
 
@@ -73,6 +74,7 @@ const createDefaultCurrent = (): CurrentProviderState => ({
   codex: "codex-1",
   gemini: "gemini-1",
   opencode: "",
+  qwen: "",
   openclaw: "",
 });
 
@@ -152,7 +154,7 @@ let mcpConfigs: McpConfigState = {
         codex: false,
         gemini: false,
         opencode: false,
-        openclaw: false,
+        qwen: false,
       },
       server: {
         type: "stdio",
@@ -170,7 +172,7 @@ let mcpConfigs: McpConfigState = {
         codex: true,
         gemini: false,
         opencode: false,
-        openclaw: false,
+        qwen: false,
       },
       server: {
         type: "http",
@@ -180,6 +182,7 @@ let mcpConfigs: McpConfigState = {
   },
   gemini: {},
   opencode: {},
+  qwen: {},
   openclaw: {},
 };
 
@@ -215,7 +218,7 @@ export const resetProviderState = () => {
           codex: false,
           gemini: false,
           opencode: false,
-          openclaw: false,
+          qwen: false,
         },
         server: {
           type: "stdio",
@@ -233,7 +236,7 @@ export const resetProviderState = () => {
           codex: true,
           gemini: false,
           opencode: false,
-          openclaw: false,
+          qwen: false,
         },
         server: {
           type: "http",
@@ -243,6 +246,7 @@ export const resetProviderState = () => {
     },
     gemini: {},
     opencode: {},
+    qwen: {},
     openclaw: {},
   };
 };

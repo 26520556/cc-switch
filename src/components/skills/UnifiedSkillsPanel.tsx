@@ -113,7 +113,7 @@ const UnifiedSkillsPanel = React.forwardRef<
   }, [skillUpdates]);
 
   const enabledCounts = useMemo(() => {
-    const counts = { claude: 0, codex: 0, gemini: 0, opencode: 0, openclaw: 0 };
+    const counts = { claude: 0, codex: 0, gemini: 0, opencode: 0, qwen: 0 };
     if (!skills) return counts;
     skills.forEach((skill) => {
       for (const app of MCP_SKILLS_APP_IDS) {
@@ -735,7 +735,7 @@ const ImportSkillsDialog: React.FC<ImportSkillsDialogProps> = ({
           codex: skill.foundIn.includes("codex"),
           gemini: skill.foundIn.includes("gemini"),
           opencode: skill.foundIn.includes("opencode"),
-          openclaw: false,
+          qwen: skill.foundIn.includes("qwen"),
         },
       ]),
     ),
@@ -760,7 +760,7 @@ const ImportSkillsDialog: React.FC<ImportSkillsDialogProps> = ({
           codex: false,
           gemini: false,
           opencode: false,
-          openclaw: false,
+          qwen: false,
         },
       })),
     );
@@ -802,7 +802,7 @@ const ImportSkillsDialog: React.FC<ImportSkillsDialogProps> = ({
                           codex: false,
                           gemini: false,
                           opencode: false,
-                          openclaw: false,
+                          qwen: false,
                         }
                       }
                       onToggle={(app, enabled) => {
@@ -814,7 +814,7 @@ const ImportSkillsDialog: React.FC<ImportSkillsDialogProps> = ({
                               codex: false,
                               gemini: false,
                               opencode: false,
-                              openclaw: false,
+                              qwen: false,
                             }),
                             [app]: enabled,
                           },
